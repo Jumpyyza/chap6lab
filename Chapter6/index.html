@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Depth Anything V2 – Monocular Depth Estimation (Chapter 6)</title>
+    <style>
+        :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; }
+        * { box-sizing: border-box; }
+        body { margin:0; font-family: "Segoe UI", Tahoma, sans-serif; background:var(--bg); color:var(--text); }
+        header { padding:20px 28px 8px; }
+        h1 { margin:0 0 4px; font-size:24px; }
+        header p { margin:0; color:var(--muted); font-size:14px; }
+        .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:12px 28px; }
+        button, label.btn { background:var(--accent); color:#0f172a; border:0; border-radius:8px; padding:9px 14px;
+                 font-weight:600; cursor:pointer; font-size:14px; }
+        button:disabled { opacity:.45; cursor:not-allowed; }
+        button.secondary { background:#334155; color:var(--text); }
+        select { padding:8px; border-radius:8px; background:#334155; color:var(--text); border:0; }
+        input[type=file] { display:none; }
+        #status { padding:0 28px; color:var(--muted); font-size:14px; min-height:20px; }
+        #status.ok { color:#4ade80; } #status.err { color:#f87171; }
+        .panels { display:grid; grid-template-columns:1fr 1fr; gap:16px; padding:16px 28px 28px; }
+        .panel { background:var(--card); border-radius:12px; padding:12px; }
+        .panel h2 { margin:0 0 8px; font-size:15px; color:var(--muted); font-weight:600; }
+        canvas { width:100%; height:auto; border-radius:8px; background:#0b1220; display:block; min-height:200px; }
+        .legend { display:flex; align-items:center; gap:8px; margin-top:8px; font-size:12px; color:var(--muted); }
+        .legend .bar { flex:1; height:10px; border-radius:5px; }
+        .stats { margin-top:8px; font-size:13px; color:var(--muted); }
+        video { display:none; }
+        footer { padding:0 28px 20px; color:var(--muted); font-size:12px; }
+        @media (max-width: 800px) { .panels { grid-template-columns:1fr; } }
+    </style>
+</head>
+<body>
+<header>
+    <h1>🌊 Depth Anything V2 — ประมาณค่าความลึกจากภาพเดียว (Monocular Depth Estimation)</h1>
+    <p>รันโมเดล AI บนเว็บเบราว์เซอร์ทั้งหมดด้วย Transformers.js (ONNX Runtime Web) — ไม่ต้องใช้ API / ไม่ส่งภาพออกนอกเครื่อง</p>
+</header>
+
+<div class="controls">
+    <label class="btn" for="imageUploader" id="uploadLabel">📁 อัปโหลดภาพ</label>
+    <input type="file" id="imageUploader" accept="image/*">
+    <button id="sampleBtn" class="secondary">🖼️ ใช้ภาพตัวอย่าง</button>
+    <button id="webcamBtn" class="secondary">📷 เปิดกล้อง (Real-time)</button>
+    <label for="cmap" style="color:var(--muted);font-size:14px">Colormap:</label>
+    <select id="cmap">
+        <option value="inferno">Inferno</option>
+        <option value="turbo">Turbo</option>
+        <option value="gray">Grayscale</option>
+    </select>
+    <button id="downloadBtn" class="secondary" disabled>💾 ดาวน์โหลดภาพความลึก</button>
+</div>
+<div id="status">กำลังโหลดโมเดล…</div>
+
+<div class="panels">
+    <div class="panel">
+        <h2>ภาพต้นฉบับ (Input)</h2>
+        <canvas id="inputCanvas"></canvas>
+    </div>
+    <div class="panel">
+        <h2>แผนที่ความลึก (Depth Map) — สีสว่าง = ใกล้กล้อง, สีมืด = ไกล</h2>
+        <canvas id="depthCanvas"></canvas>
+        <div class="legend"><span>ไกล</span><div class="bar" id="legendBar"></div><span>ใกล้</span></div>
+        <div class="stats" id="stats"></div>
+    </div>
+</div>
+<video id="video" autoplay playsinline muted></video>
+<footer>Model: <a style="color:var(--accent)" href="https://huggingface.co/onnx-community/depth-anything-v2-small" target="_blank">onnx-community/depth-anything-v2-small</a>
+    (Depth Anything V2, Yang et al., 2024) · Library: <a style="color:var(--accent)" href="https://huggingface.co/docs/transformers.js" target="_blank">Transformers.js</a></footer>
+
+<script type="module">
+    import { pipeline, RawImage, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
+
+    env.allowLocalModels = false;   // โหลดโมเดลจาก Hugging Face Hub เท่านั้น
+
+    const MODEL_ID = 'onnx-community/depth-anything-v2-small';
+    const SAMPLE_URL = 'https://huggingface.co/datasets/Xenova/transformers.js-docs/resolve/main/cats.jpg';
+    const MAX_SIDE = 640;   // ย่อภาพด้านยาวไม่เกิน 640px เพื่อให้ประมวลผลเร็วขึ้น
+
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $('status'), inputCanvas = $('inputCanvas'), depthCanvas = $('depthCanvas');
+    const video = $('video'), statsEl = $('stats');
+    const buttons = ['sampleBtn', 'webcamBtn'].map($);
+
+    let depthEstimator = null, device = 'wasm';
+    let lastDepth = null;          // เก็บผลลัพธ์ล่าสุดไว้เปลี่ยน colormap ได้ทันที
+    let webcamOn = false, stream = null;
+
+    function setStatus(msg, cls = '') { statusEl.textContent = msg; statusEl.className = cls; }
+    function setBusy(b) { buttons.forEach(x => x.disabled = b); $('uploadLabel').style.pointerEvents = b ? 'none' : ''; }
+
+    // ---------------- Colormaps ----------------
+    // ค่าสีหลัก (control points) แล้ว interpolate เป็นตาราง 256 ค่า
+    const CMAP_STOPS = {
+        inferno: [[0,0,4],[40,11,84],[101,21,110],[159,42,99],[212,72,66],[245,125,21],[250,193,39],[252,255,164]],
+        turbo:   [[48,18,59],[70,107,227],[40,187,236],[49,242,153],[162,252,60],[237,208,58],[251,128,34],[210,48,5],[122,4,3]],
+        gray:    [[0,0,0],[255,255,255]],
+    };
+    function buildLUT(stops) {
+        const lut = new Uint8ClampedArray(256 * 3);
+        for (let i = 0; i < 256; i++) {
+            const t = i / 255 * (stops.length - 1), k = Math.min(Math.floor(t), stops.length - 2), f = t - k;
+            for (let c = 0; c < 3; c++) lut[i * 3 + c] = stops[k][c] + (stops[k + 1][c] - stops[k][c]) * f;
+        }
+        return lut;
+    }
+    const LUTS = Object.fromEntries(Object.entries(CMAP_STOPS).map(([k, v]) => [k, buildLUT(v)]));
+
+    function drawLegend() {
+        const lut = LUTS[$('cmap').value], parts = [];
+        for (let i = 0; i <= 255; i += 32) parts.push(`rgb(${lut[i*3]},${lut[i*3+1]},${lut[i*3+2]})`);
+        $('legendBar').style.background = `linear-gradient(to right, ${parts.join(',')})`;
+    }
+
+    // วาด depth map (RawImage 1 channel, 0–255) ด้วย colormap ที่เลือก
+    function renderDepth(depth) {
+        const lut = LUTS[$('cmap').value];
+        const { width, height, data } = depth;
+        depthCanvas.width = width; depthCanvas.height = height;
+        const ctx = depthCanvas.getContext('2d');
+        const out = ctx.createImageData(width, height);
+        for (let i = 0; i < width * height; i++) {
+            const v = data[i * depth.channels];
+            out.data[i*4] = lut[v*3]; out.data[i*4+1] = lut[v*3+1]; out.data[i*4+2] = lut[v*3+2]; out.data[i*4+3] = 255;
+        }
+        ctx.putImageData(out, 0, 0);
+        $('downloadBtn').disabled = false;
+    }
+
+    // ---------------- Model ----------------
+    async function loadModel() {
+        const progress = {};
+        const progress_callback = (p) => {
+            if (p.status === 'progress' && p.file) {
+                progress[p.file] = p.progress;
+                const avg = Object.values(progress).reduce((a, b) => a + b, 0) / Object.keys(progress).length;
+                setStatus(`กำลังดาวน์โหลดโมเดล ${MODEL_ID} … ${avg.toFixed(0)}%`);
+            }
+        };
+        // ใช้ WebGPU ถ้าเบราว์เซอร์รองรับ (เร็วกว่า) ไม่เช่นนั้นใช้ WASM (CPU)
+        if (navigator.gpu) {
+            try {
+                depthEstimator = await pipeline('depth-estimation', MODEL_ID, { device: 'webgpu', dtype: 'fp32', progress_callback });
+                device = 'webgpu';
+                return;
+            } catch (e) { console.warn('WebGPU ใช้ไม่ได้ เปลี่ยนเป็น WASM:', e); }
+        }
+        depthEstimator = await pipeline('depth-estimation', MODEL_ID, { device: 'wasm', dtype: 'q8', progress_callback });
+        device = 'wasm';
+    }
+
+    // วาดภาพ (img / video) ลง inputCanvas โดยย่อขนาดไม่ให้เกิน MAX_SIDE แล้วแปลงเป็น RawImage
+    function toRawImage(source, sw, sh) {
+        const scale = Math.min(1, MAX_SIDE / Math.max(sw, sh));
+        const w = Math.round(sw * scale), h = Math.round(sh * scale);
+        inputCanvas.width = w; inputCanvas.height = h;
+        const ctx = inputCanvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(source, 0, 0, w, h);
+        const { data } = ctx.getImageData(0, 0, w, h);
+        return new RawImage(data, w, h, 4).rgb();
+    }
+
+    async function estimate(rawImage) {
+        const t0 = performance.now();
+        const { depth, predicted_depth } = await depthEstimator(rawImage);
+        const ms = performance.now() - t0;
+        lastDepth = depth;
+        renderDepth(depth);
+        statsEl.textContent = `ขนาดภาพ ${rawImage.width}×${rawImage.height}px · Model output ${predicted_depth.dims.join('×')} · ` +
+                              `เวลา inference ${ms.toFixed(0)} ms · Device: ${device.toUpperCase()}`;
+        return ms;
+    }
+
+    async function runOnImage(img) {
+        stopWebcam();
+        setBusy(true);
+        setStatus('กำลังประมวลผลภาพ…');
+        try {
+            const ms = await estimate(toRawImage(img, img.naturalWidth, img.naturalHeight));
+            setStatus(`✅ ประมาณค่าความลึกสำเร็จ (${ms.toFixed(0)} ms)`, 'ok');
+        } catch (e) { console.error(e); setStatus('❌ เกิดข้อผิดพลาด: ' + e.message, 'err'); }
+        setBusy(false);
+    }
+
+    function loadImage(src) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('โหลดภาพไม่สำเร็จ'));
+            img.src = src;
+        });
+    }
+
+    // ---------------- Webcam (real-time) ----------------
+    async function startWebcam() {
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+        } catch (e) { setStatus('❌ เปิดกล้องไม่ได้: ' + e.message, 'err'); return; }
+        video.srcObject = stream;
+        await video.play();
+        webcamOn = true;
+        $('webcamBtn').textContent = '⏹️ ปิดกล้อง';
+        setStatus('📷 กำลังประมวลผลภาพจากกล้องแบบ Real-time…', 'ok');
+        loop();
+    }
+    function stopWebcam() {
+        webcamOn = false;
+        if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+        $('webcamBtn').textContent = '📷 เปิดกล้อง (Real-time)';
+    }
+    async function loop() {
+        while (webcamOn) {
+            try {
+                const ms = await estimate(toRawImage(video, video.videoWidth, video.videoHeight));
+                statsEl.textContent += ` · ${(1000 / ms).toFixed(1)} FPS`;
+            } catch (e) { console.error(e); stopWebcam(); setStatus('❌ ' + e.message, 'err'); }
+            await new Promise(r => requestAnimationFrame(r));
+        }
+    }
+
+    // ---------------- Events ----------------
+    $('imageUploader').addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const url = URL.createObjectURL(file);
+        loadImage(url).then(runOnImage).finally(() => URL.revokeObjectURL(url));
+        e.target.value = '';
+    });
+    $('sampleBtn').addEventListener('click', async () => {
+        setStatus('กำลังโหลดภาพตัวอย่าง…');
+        try { runOnImage(await loadImage(SAMPLE_URL)); } catch (e) { setStatus('❌ ' + e.message, 'err'); }
+    });
+    $('webcamBtn').addEventListener('click', () => webcamOn ? stopWebcam() : startWebcam());
+    $('cmap').addEventListener('change', () => { drawLegend(); if (lastDepth) renderDepth(lastDepth); });
+    $('downloadBtn').addEventListener('click', () => {
+        const a = document.createElement('a');
+        a.download = 'depth_map.png';
+        a.href = depthCanvas.toDataURL('image/png');
+        a.click();
+    });
+
+    // ---------------- Start ----------------
+    drawLegend();
+    setBusy(true);
+    try {
+        await loadModel();
+        setStatus(`✅ โหลดโมเดลเรียบร้อย (Device: ${device.toUpperCase()}) — อัปโหลดภาพ, ใช้ภาพตัวอย่าง หรือเปิดกล้องได้เลย`, 'ok');
+        setBusy(false);
+    } catch (e) {
+        console.error(e);
+        setStatus('❌ โหลดโมเดลไม่สำเร็จ: ' + e.message, 'err');
+    }
+</script>
+</body>
+</html>

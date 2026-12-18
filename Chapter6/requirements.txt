@@ -1,0 +1,8 @@
+# โปรเจกต์นี้เป็นเว็บแอปฝั่งลูกข่าย (HTML + JavaScript) ที่รันโมเดล AI บนเบราว์เซอร์ด้วย Transformers.js
+# ไม่ต้องติดตั้งแพ็กเกจ Python เพิ่มเติม — ใช้เพียง Python 3 (มี http.server ในตัว) สำหรับเปิด Local Server
+#
+# ไลบรารี JavaScript ที่ใช้ (โหลดผ่าน CDN อัตโนมัติ ไม่ต้องติดตั้ง):
+#   @huggingface/transformers==3.5.1
+#
+# โมเดล AI (ดาวน์โหลดอัตโนมัติจาก Hugging Face Hub ครั้งแรกที่เปิดหน้าเว็บ แล้วเก็บไว้ใน cache ของเบราว์เซอร์):
+#   onnx-community/depth-anything-v2-small
